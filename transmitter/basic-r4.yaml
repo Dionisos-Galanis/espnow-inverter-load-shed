@@ -1,0 +1,105 @@
+substitutions:
+  receiver_1_mac: !secret receiver_1_mac
+  receiver_2_mac: !secret receiver_2_mac
+  receiver_1_key: !secret receiver_1_key
+  receiver_2_key: !secret receiver_2_key
+
+esphome:
+  name: inverter-basic-r4
+  includes:
+    - heartbeat.h
+  on_boot:
+    - priority: 1000
+      then:
+        - lambda: |-
+            gpio_set_level(GPIO_NUM_4, 0);
+            gpio_hold_dis(GPIO_NUM_4);
+            gpio_hold_dis(GPIO_NUM_6);
+    - priority: 300
+      then:
+        - lambda: |-
+            // The original Liberator firmware saved STA credentials under the
+            // same fixed preference key that this ESPHome AP-only build reads.
+            constexpr uint32_t legacy_wifi_key = 88491487UL;
+            auto old = global_preferences->make_preference<wifi::SavedWifiSettings>(legacy_wifi_key, true);
+            wifi::SavedWifiSettings previous{};
+            if (old.load(&previous)) {
+              auto marker = global_preferences->make_preference<uint8_t>(legacy_wifi_key, true);
+              const uint8_t invalid_record = 0;
+              if (!marker.save(&invalid_record) || !global_preferences->sync()) {
+                wifi::global_wifi_component->set_enable_on_boot(false);
+                ESP_LOGE("inverter", "Could not persist the legacy Wi-Fi migration");
+              }
+            }
+
+esp32:
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  baud_rate: 0
+
+switch:
+  - platform: gpio
+    id: unused_relay
+    internal: true
+    pin: GPIO4
+    restore_mode: ALWAYS_OFF
+
+output:
+  - platform: gpio
+    id: heartbeat_led
+    pin: GPIO6
+
+wifi:
+  reboot_timeout: 0s
+  power_save_mode: none
+  ap:
+    ssid: Inverter-BASIC-R4
+    password: !secret transmitter_ap_password
+    channel: 6
+
+ota:
+  - platform: esphome
+    encryption:
+      key: !secret transmitter_ota_key
+
+espnow:
+  id: radio
+  enable_on_boot: false
+  auto_add_peer: false
+  peers:
+    - ${receiver_1_mac}
+    - ${receiver_2_mac}
+  on_receive:
+    then:
+      - lambda: |-
+          inverter::heartbeat().receive(info.src_addr, data, size,
+                                        "${receiver_1_key}", "${receiver_2_key}");
+
+interval:
+  - interval: 250ms
+    then:
+      - lambda: |-
+          // ESP-IDF posts AP_START asynchronously. Let ESPHome process it
+          // before enabling the STA interface used by ESP-NOW.
+          if (!id(radio)->is_disabled() || id(radio)->is_failed() ||
+              !wifi::global_wifi_component->is_ap_active())
+            return;
+          // Enable STA for ESP-NOW without associating to any Wi-Fi network.
+          if (esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK)
+            id(radio)->enable();
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (id(radio)->is_disabled() || id(radio)->is_failed())
+            return;
+          id(heartbeat_led).turn_on();
+          inverter::heartbeat().send(*id(radio), "${receiver_1_key}", "${receiver_2_key}");
+      - delay: 250ms
+      - output.turn_off: heartbeat_led
+packages:
+  maintenance: !include ../common/maintenance-ap.yaml
+

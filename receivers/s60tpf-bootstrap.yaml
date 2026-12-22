@@ -1,0 +1,34 @@
+# Build for one device at a time using that receiver's local secrets.yaml.
+packages:
+  receiver: !include s60tpf-universal.yaml
+
+substitutions:
+  target_mac: !secret target_mac
+  transmitter_mac: !secret transmitter_mac
+  slot: !secret receiver_slot
+  pair_key: !secret pair_key
+  ap_name: !secret ap_name
+  ap_password: !secret ap_password
+  ota_key: !secret ota_key
+
+esphome:
+  on_boot:
+    - priority: 350
+      then:
+        - lambda: |-
+            std::array<uint8_t, 6> owner{}, transmitter{};
+            if (!inverter::parse_mac("${target_mac}", owner) ||
+                !inverter::parse_mac("${transmitter_mac}", transmitter) ||
+                !inverter::migrate_settings(${slot}, owner, transmitter, "${ap_name}",
+                                             "${ap_password}", "${pair_key}", "${ota_key}"))
+              return;
+            // Remove the obsolete STA settings record used by the conversion baseline.
+            constexpr uint32_t legacy_wifi_key = 88491487UL;
+            auto old = global_preferences->make_preference<wifi::SavedWifiSettings>(legacy_wifi_key, true);
+            wifi::SavedWifiSettings previous{};
+            if (old.load(&previous)) {
+              auto marker = global_preferences->make_preference<uint8_t>(legacy_wifi_key, true);
+              const uint8_t empty = 0;
+              if (!marker.save(&empty) || !global_preferences->sync())
+                return;
+            }

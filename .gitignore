@@ -1,0 +1,11 @@
+secrets.yaml
+*.secret.yaml
+.esphome/
+.platformio/
+firmware/
+backups/
+*.bin
+*.ota
+*.elf
+*.log
+.codex-attachments/

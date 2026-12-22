@@ -1,0 +1,135 @@
+esphome:
+  name: inverter-s60
+  name_add_mac_suffix: true
+  includes:
+    - ../transmitter/heartbeat.h
+    - heartbeat-receiver.h
+    - receiver-settings.h
+  on_boot:
+    - priority: 1000
+      then:
+        - lambda: |-
+            gpio_set_level(GPIO_NUM_4, 0);
+            gpio_hold_dis(GPIO_NUM_4);
+            gpio_hold_dis(GPIO_NUM_5);
+    - priority: 300
+      then:
+        - lambda: |-
+            if (!inverter::configure_receiver_management(*id(receiver_ota)))
+              return;
+            id(radio)->add_peer(inverter::receiver_settings().transmitter);
+            id(receiver_ready) = true;
+            wifi::global_wifi_component->set_enable_on_boot(true);
+  on_loop:
+    - lambda: |-
+        const bool allow_on = id(receiver_ready) && !id(ota_relay_inhibited) &&
+                              !id(radio)->is_disabled() && !id(radio)->is_failed() &&
+                              inverter::configured_receiver().qualified(millis());
+        if (allow_on != id(bench_relay).state) {
+          if (allow_on)
+            id(bench_relay).turn_on();
+          else
+            id(bench_relay).turn_off();
+        }
+
+esp32:
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  baud_rate: 0
+
+globals:
+  - id: receiver_ready
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: ota_relay_inhibited
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+
+switch:
+  - platform: gpio
+    id: bench_relay
+    internal: true
+    pin: GPIO4
+    restore_mode: ALWAYS_OFF
+
+output:
+  - platform: gpio
+    id: heartbeat_led
+    pin: GPIO5
+
+wifi:
+  enable_on_boot: false
+  reboot_timeout: 0s
+  power_save_mode: none
+  ap:
+    ssid: Inverter-Unconfigured
+    channel: 6
+
+safe_mode:
+  on_safe_mode:
+    then:
+      - lambda: |-
+          gpio_set_level(GPIO_NUM_4, 0);
+          gpio_hold_dis(GPIO_NUM_4);
+          gpio_set_direction(GPIO_NUM_4, GPIO_MODE_OUTPUT);
+          if (inverter::configure_receiver_management(*id(receiver_ota)))
+            wifi::global_wifi_component->enable();
+
+ota:
+  - platform: esphome
+    id: receiver_ota
+    encryption:
+      # Build-time sentinel enables Noise support. No network is started
+      # unless it is replaced by a validated per-device key.
+      key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    on_begin:
+      then:
+        - globals.set:
+            id: ota_relay_inhibited
+            value: 'true'
+        - switch.turn_off: bench_relay
+
+espnow:
+  id: radio
+  enable_on_boot: false
+  auto_add_peer: false
+  on_receive:
+    then:
+      - lambda: |-
+          if (!id(receiver_ready))
+            return;
+          const auto &cfg = inverter::receiver_settings();
+          if (std::memcmp(info.src_addr, cfg.transmitter.data(), cfg.transmitter.size()) == 0)
+            inverter::configured_receiver().receive(data, size, cfg.pair_key, millis());
+
+interval:
+  - interval: 250ms
+    then:
+      - lambda: |-
+          if (!id(receiver_ready) || !id(radio)->is_disabled() || id(radio)->is_failed() ||
+              !wifi::global_wifi_component->is_ap_active())
+            return;
+          if (esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK)
+            id(radio)->enable();
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (!id(receiver_ready))
+            return;
+          const uint32_t now = millis();
+          auto &receiver = inverter::configured_receiver();
+          if (!id(radio)->is_disabled() && !id(radio)->is_failed())
+            receiver.tick(*id(radio), inverter::receiver_settings().pair_key, now);
+          if (receiver.led_on(now))
+            id(heartbeat_led).turn_on();
+          else
+            id(heartbeat_led).turn_off();
+packages:
+  maintenance: !include ../common/maintenance-ap.yaml
+

@@ -1,0 +1,29 @@
+esphome:
+  includes:
+    - maintenance-ap.h
+
+binary_sensor:
+  - platform: gpio
+    id: maintenance_button
+    internal: true
+    pin:
+      number: GPIO9
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 3s
+      - delayed_off: 35ms
+    on_press:
+      - lambda: inverter::maintenance_ap().request(millis());
+
+ota:
+  - platform: esphome
+    on_begin:
+      - lambda: inverter::maintenance_ap().ota_started();
+    on_error:
+      - lambda: inverter::maintenance_ap().ota_failed(millis());
+
+interval:
+  - interval: 250ms
+    then:
+      - lambda: inverter::maintenance_ap().tick(millis());
